@@ -13,19 +13,103 @@ import {ACTOR_APP, planNewTask, planPromote} from '../core/mutation.ts';
 import {describeSchedule, firstOn, nextAfter, TICKLER_TAG, type Schedule, type TicklerFile} from '../core/recurrence.ts';
 import {readyToPromote} from '../core/tickler.ts';
 import {todayIso} from '../core/time.ts';
+import {existsSync, readFileSync, renameSync, unlinkSync, writeFileSync} from 'node:fs';
+import {join} from 'node:path';
+import {PRIVATE_FILE} from './fileModes.ts';
 import type {Store} from './store.ts';
 
-/** Promote whatever is due, in one transaction. Returns how many moved. */
-export function sweepTickler(store: Store, nowIso: string): number {
-  const app = store.as(ACTOR_APP);
-  return app.batch(() => {
-    let promoted = 0;
-    for (const file of readyToPromote(app.load().tasks, nowIso)) {
-      const result = app.updateTask(file.task.id, task => planPromote(task, {nowIso}));
-      if (result.kind === 'ok') promoted += 1;
+/** The server sweeps once a minute; ten minutes without one that worked means it has stopped (I27). */
+export const SWEEP_STALE_MS = 10 * 60_000;
+/** Where the running server keeps its sweep's last success, for `omni service status`. Removed when it stops. */
+export const SWEEP_FILE = 'sweep.json';
+
+export interface SweepStatus {
+  /** When the last sweep without a non-busy error finished, or null when none has since the server started. */
+  last: string | null;
+  stale: boolean;
+}
+
+/**
+ * Whether the server's sweep has stopped working: stale when the last good sweep, or with none
+ * at all `since` (when the server started), is `SWEEP_STALE_MS` or more before `now`.
+ */
+export function sweepStatus(last: string | null, now: Date, since: Date): SweepStatus {
+  const from = last === null ? since.getTime() : Date.parse(last);
+  return {last, stale: now.getTime() - from >= SWEEP_STALE_MS};
+}
+
+/** Record the sweep's last success (null for none yet) and when the server started. */
+export function writeSweepFile(dataDir: string, record: {last: string | null; since: string}): void {
+  const path = join(dataDir, SWEEP_FILE);
+  writeFileSync(`${path}.partial`, JSON.stringify(record), {mode: PRIVATE_FILE});
+  renameSync(`${path}.partial`, path);
+}
+
+export function removeSweepFile(dataDir: string): void {
+  const path = join(dataDir, SWEEP_FILE);
+  if (existsSync(path)) unlinkSync(path);
+}
+
+/** The sweep's state as the running server last wrote it, or undefined when no server is sweeping (or it stopped cleanly). */
+export function readSweepStatus(dataDir: string, now: Date): SweepStatus | undefined {
+  const path = join(dataDir, SWEEP_FILE);
+  if (!existsSync(path)) return undefined;
+  try {
+    const record = JSON.parse(readFileSync(path, 'utf8')) as {last?: unknown; since?: unknown};
+    const last = typeof record.last === 'string' ? record.last : null;
+    const since = typeof record.since === 'string' ? new Date(record.since) : now;
+    return sweepStatus(last, now, since);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * What the server's sweep does with an item that throws: told the item's id, it carries on
+ * with the next one (R39). Without one, the first error ends the sweep, as a command wants.
+ */
+export type SweepError = (itemId: string, error: unknown) => void;
+
+/**
+ * Run `fire` on each item. Without `onError`, all of them in one transaction that the first
+ * error rolls back. With it, each in its own transaction, so one bad item cannot stop the
+ * others; `onError` hears about the bad one. Only call with `onError` outside a batch: a
+ * nested batch joins the outer one, which an error would leave half-written.
+ */
+function eachItem<T>(app: Store, items: readonly T[], idOf: (item: T) => string, fire: (item: T) => boolean, onError?: SweepError): number {
+  const run = () => {
+    let count = 0;
+    for (const item of items) {
+      if (onError === undefined) {
+        if (fire(item)) count += 1;
+        continue;
+      }
+      try {
+        if (app.batch(() => fire(item))) count += 1;
+      } catch (error) {
+        onError(idOf(item), error);
+      }
     }
-    return promoted;
-  });
+    return count;
+  };
+  return onError === undefined ? app.batch(run) : run();
+}
+
+/** Promote whatever is due. Returns how many moved. See `eachItem` for `onError`. */
+export function sweepTickler(store: Store, nowIso: string, onError?: SweepError): number {
+  const app = store.as(ACTOR_APP);
+  return eachItem(
+    app,
+    readyToPromote(app.load().tasks, nowIso).map(file => file.task.id),
+    id => id,
+    id => {
+      // Read again inside this item's transaction: it may have moved since the list.
+      const current = app.getTask(id);
+      if (current === undefined || readyToPromote([current], nowIso).length === 0) return false;
+      return app.updateTask(id, task => planPromote(task, {nowIso})).kind === 'ok';
+    },
+    onError,
+  );
 }
 
 /** Start a tickler item. One that is already due fires straight away rather than at the next sweep. */
@@ -46,22 +130,27 @@ export function createTickler(store: Store, title: string, schedule: Schedule, n
 }
 
 /**
- * Fire every tickler item whose day has come, in one transaction. Returns how many
- * tasks were created.
+ * Fire every tickler item whose day has come. Returns how many tasks were created. See
+ * `eachItem` for `onError`.
  *
  * Two rules keep `next` from filling up. Missed firings collapse: after a week with the
  * server off, a weekly item makes one task, not one per missed Monday, and then waits for
  * the next Monday after today. And firings do not stack: while the task from the last
  * firing is still open, a firing makes nothing, and the schedule simply moves on.
  */
-export function sweepRecurring(store: Store, nowIso: string): number {
+export function sweepRecurring(store: Store, nowIso: string, onError?: SweepError): number {
   const app = store.as(ACTOR_APP);
   const today = todayIso(nowIso);
-  return app.batch(() => {
-    let created = 0;
-    for (const {tickler} of app.listTicklers()) {
-      if (tickler.nextOn > today) continue;
+  return eachItem(
+    app,
+    app.listTicklers().map(file => file.tickler.id),
+    id => id,
+    id => {
+      // Read again inside this item's transaction: it may have changed since the list.
+      const tickler = app.getTickler(id)?.tickler;
+      if (tickler === undefined || tickler.nextOn > today) return false;
 
+      let created = false;
       const previous = tickler.lastTaskId === undefined ? undefined : app.getTask(tickler.lastTaskId);
       let lastTaskId = tickler.lastTaskId;
       if (previous === undefined || previous.task.state === 'done') {
@@ -75,7 +164,7 @@ export function sweepRecurring(store: Store, nowIso: string): number {
           note: `From the tickler: ${describeSchedule(tickler.schedule)}.`,
         });
         if (app.createTask(task).kind === 'ok') {
-          created += 1;
+          created = true;
           lastTaskId = task.id;
         }
       }
@@ -90,9 +179,10 @@ export function sweepRecurring(store: Store, nowIso: string): number {
           ...(lastTaskId === undefined ? {} : {lastTaskId}),
         }));
       }
-    }
-    return created;
-  });
+      return created;
+    },
+    onError,
+  );
 }
 
 /** Find a tickler item by id or unique id prefix. */

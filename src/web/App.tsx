@@ -32,6 +32,7 @@ import {Detail, type DetailActions} from './Detail.tsx';
 import {Confirm, Help, MoveMenu, Prompt, type PromptRequest} from './Dialogs.tsx';
 import {intentFor, type Intent} from './keys.ts';
 import {BackupWarning} from './BackupWarning.tsx';
+import {SweepWarning} from './SweepWarning.tsx';
 
 const LIST_BLURBS: Record<TaskState, string> = {
   inbox: 'Captured, not yet thought about',
@@ -760,6 +761,7 @@ function Workspace({session, onSignedOut}: {session: Session; onSignedOut: () =>
         </button>
       </header>
       <BackupWarning backup={session.backup} />
+      <SweepWarning sweep={session.sweep} />
 
       <nav className="tabs" aria-label="Lists">
         {TASK_STATES.map((state, position) => (

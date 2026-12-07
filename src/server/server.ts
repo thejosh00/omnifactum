@@ -16,7 +16,8 @@ import {checkPin, findAccount, listAccounts} from '../db/database.ts';
 import {EventHub, eventToJson, eventsSince, latestEventSeq} from '../db/events.ts';
 import {backupStatus, dailyBackup} from '../db/backup.ts';
 import {Store} from '../db/store.ts';
-import {sweepRecurring, sweepTickler} from '../db/tickler.ts';
+import {isBusy} from '../db/busy.ts';
+import {removeSweepFile, sweepRecurring, sweepStatus, sweepTickler, writeSweepFile, type SweepError} from '../db/tickler.ts';
 import {errorResponse, handleApi, json} from './api.ts';
 import {checkRequest} from './hostCheck.ts';
 import {PinLimiter} from './pinLimit.ts';
@@ -36,6 +37,8 @@ export interface ServeOptions {
   development?: boolean;
   /** Off in tests, which drive the sweep themselves. */
   tickler?: boolean;
+  /** Where a sweep's errors are written (serve.log under the service). Defaults to `backups.log`. */
+  log?: (line: string) => void;
   /** Take a daily backup into `<dataDir>/backups`. Off unless given. */
   backups?: {dataDir: string; log?: (line: string) => void};
   /** The data folder, for reporting on its backups without taking any (tests). Defaults to `backups.dataDir`. */
@@ -50,6 +53,8 @@ export interface RunningServer {
   server: Server<undefined>;
   hub: EventHub;
   url: string;
+  /** Sweep the tickler now rather than waiting for the minute (tests). Does nothing with the tickler off. */
+  sweep(): void;
   stop(): Promise<void>;
 }
 
@@ -191,6 +196,10 @@ export function startServer(options: ServeOptions): RunningServer {
 
   const dataDir = options.dataDir ?? options.backups?.dataDir;
   const startedAt = new Date(now());
+  const log = options.log ?? options.backups?.log;
+  const ticklerOn = options.tickler !== false;
+  /** When the last sweep without a non-busy error finished (I27). */
+  let lastSweep: string | null = null;
 
   const server: Server<undefined> = Bun.serve({
     port: options.port ?? 7777,
@@ -208,7 +217,16 @@ export function startServer(options: ServeOptions): RunningServer {
           if (caller instanceof Response) return caller;
           // Signed-in callers only: whether the daily backup has stopped (I26). Omitted when the server has no data folder.
           const backup = dataDir === undefined ? undefined : backupStatus(dataDir, new Date(now()), startedAt);
-          return json({ok: true, account: caller.account.name, actor: caller.actor, accounts: accountsJson(db), ...(backup === undefined ? {} : {backup})});
+          // And whether the tickler sweep has stopped working (I27). Omitted when the server doesn't sweep.
+          const sweep = ticklerOn ? sweepStatus(lastSweep, new Date(now()), startedAt) : undefined;
+          return json({
+            ok: true,
+            account: caller.account.name,
+            actor: caller.actor,
+            accounts: accountsJson(db),
+            ...(backup === undefined ? {} : {backup}),
+            ...(sweep === undefined ? {} : {sweep}),
+          });
         }),
         POST: guard(request => login(db, request, now, limiter, server.requestIP(request)?.address ?? 'unknown')),
         DELETE: guard(request => {
@@ -238,18 +256,48 @@ export function startServer(options: ServeOptions): RunningServer {
   });
 
   let timer: ReturnType<typeof setInterval> | undefined;
-  if (options.tickler !== false) {
-    const sweep = () => {
+  const record = () => {
+    if (dataDir === undefined) return;
+    try {
+      writeSweepFile(dataDir, {last: lastSweep, since: startedAt.toISOString()});
+    } catch (error) {
+      log?.(`${now()} could not record the sweep: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
+  /**
+   * Each item on its own (I27): one that throws is logged with its account and id, and the
+   * others still fire. A busy database is not a failure: the next sweep will do it.
+   */
+  const sweep = () => {
+    let failed = false;
+    try {
       for (const account of listAccounts(db)) {
+        const onError: SweepError = (itemId, error) => {
+          if (isBusy(error)) return;
+          failed = true;
+          log?.(`${now()} sweep failed in account ${account.name}, item ${itemId}: ${error instanceof Error ? error.message : String(error)}`);
+        };
         try {
           const store = new Store(db, account, {hub, now});
-          sweepTickler(store, now());
-          sweepRecurring(store, now());
-        } catch {
-          // Busy or otherwise: the next sweep will do it.
+          sweepTickler(store, now(), onError);
+          sweepRecurring(store, now(), onError);
+        } catch (error) {
+          onError('(listing the items)', error);
         }
       }
-    };
+    } catch (error) {
+      if (!isBusy(error)) {
+        failed = true;
+        log?.(`${now()} sweep failed listing the accounts: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    if (!failed) {
+      lastSweep = now();
+      record();
+    }
+  };
+  if (ticklerOn) {
+    record();
     sweep();
     timer = setInterval(sweep, TICKLER_INTERVAL_MS);
   }
@@ -274,8 +322,13 @@ export function startServer(options: ServeOptions): RunningServer {
     server,
     hub,
     url: server.url.toString().replace(/\/$/, ''),
+    sweep() {
+      if (ticklerOn) sweep();
+    },
     async stop() {
       if (timer !== undefined) clearInterval(timer);
+      // A server that stopped on purpose is not a stalled sweep; one that died leaves the file behind.
+      if (ticklerOn && dataDir !== undefined) removeSweepFile(dataDir);
       if (backupTimer !== undefined) clearInterval(backupTimer);
       await server.stop(true);
     },

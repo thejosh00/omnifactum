@@ -161,7 +161,7 @@ describe('omni service', () => {
 });
 
 /** `omni service status` against a data folder whose newest daily backup was written `hours` ago (none when undefined). */
-function status(options: {backupHours?: number; manualHours?: number; dbHours?: number; installed?: boolean; running?: boolean}) {
+function status(options: {backupHours?: number; manualHours?: number; dbHours?: number; installed?: boolean; running?: boolean; sweep?: {lastMinutes: number | null; sinceMinutes: number}}) {
   const dir = mkdtempSync(join(tmpdir(), 'omni-status-'));
   dirs.push(dir);
   const now = new Date('2026-09-12T15:00:00Z');
@@ -181,6 +181,10 @@ function status(options: {backupHours?: number; manualHours?: number; dbHours?: 
     write(join(dir, 'backups', 'omni-label-pre-migration-v3-20260912T140000.db'), options.manualHours);
   }
   if (options.installed !== false) writeFileSync(join(dir, 'agents', `${SERVICE_LABEL}.plist`), '');
+  // R39: what a running server records of its sweep (sweep.json); none when undefined.
+  const ago = (minutes: number) => new Date(now.getTime() - minutes * 60_000).toISOString();
+  const sweepLast = options.sweep?.lastMinutes == null ? null : ago(options.sweep.lastMinutes);
+  if (options.sweep !== undefined) writeFileSync(join(dir, 'sweep.json'), JSON.stringify({last: sweepLast, since: ago(options.sweep.sinceMinutes)}));
   const out: string[] = [];
   const ctx = {
     dataDir: dir,
@@ -193,7 +197,7 @@ function status(options: {backupHours?: number; manualHours?: number; dbHours?: 
     launchctl: () => (options.running === false ? {code: 113, stdout: '', stderr: 'Could not find service'} : {code: 0, stdout: 'pid = 42', stderr: ''}),
   };
   const code = serviceCommand(ctx as ServiceContext, ['status']);
-  return {code, out, written};
+  return {code, out, written, sweepLast};
 }
 
 test('service status warns and exits 1 when the daily backup is stale, running or not', () => {
@@ -237,4 +241,31 @@ test('service status with no daily backup warns only when the database is itself
   expect(young.out).toContain('no backups yet');
   expect(young.out.some(line => line.startsWith('warning'))).toBe(false);
   expect(young.code).toBe(0);
+});
+
+test('R39: service status warns and exits 1 when the tickler sweep has not worked for 10 minutes, and not at 9', () => {
+  const stalled = status({backupHours: 1, sweep: {lastMinutes: 10, sinceMinutes: 60}});
+  expect(stalled.out).toContain(`warning: the tickler sweep has not worked since ${new Date(stalled.sweepLast!).toLocaleString()}: see serve.log`);
+  expect(stalled.out.some(line => line.startsWith('warning: no backup'))).toBe(false);
+  expect(stalled.code).toBe(1);
+  const nine = status({backupHours: 1, sweep: {lastMinutes: 9, sinceMinutes: 60}});
+  expect(nine.out.some(line => line.startsWith('warning'))).toBe(false);
+  expect(nine.code).toBe(0);
+  // A server whose sweep has never worked since it started, for 10 minutes.
+  const never = status({backupHours: 1, sweep: {lastMinutes: null, sinceMinutes: 10}});
+  expect(never.out).toContain('warning: the tickler sweep has not worked since the server started: see serve.log');
+  expect(never.code).toBe(1);
+  const young = status({backupHours: 1, sweep: {lastMinutes: null, sinceMinutes: 9}});
+  expect(young.code).toBe(0);
+  // Both stopped: both warnings, still exit 1.
+  const both = status({backupHours: 37, sweep: {lastMinutes: 30, sinceMinutes: 60}});
+  expect(both.out.filter(line => line.startsWith('warning')).length).toBe(2);
+  expect(both.code).toBe(1);
+});
+
+test('R39: service status says nothing about the sweep when no server left a record of one', () => {
+  // A server that stopped cleanly removes sweep.json: not running is not a stalled sweep.
+  const none = status({backupHours: 1, running: false});
+  expect(none.out.some(line => line.includes('sweep'))).toBe(false);
+  expect(none.code).toBe(0);
 });

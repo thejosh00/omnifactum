@@ -246,6 +246,12 @@ code {
 .app:has(> .backup-warning) {
   grid-template-rows: auto auto auto 1fr;
 }
+.app:has(> .sweep-warning) {
+  grid-template-rows: auto auto auto 1fr;
+}
+.app:has(> .backup-warning):has(> .sweep-warning) {
+  grid-template-rows: auto auto auto auto 1fr;
+}
 .app.with-detail {
   grid-template-columns: minmax(0, 1fr) minmax(360px, 44%);
 }
@@ -1101,6 +1107,18 @@ button.link.meta-project:hover {
 
 /* The daily backup has stopped (BackupWarning.tsx): on every page until it runs again. */
 .backup-warning {
+  grid-column: 1 / -1;
+  margin: 0;
+  padding: 8px 16px;
+  background: var(--danger-soft);
+  color: var(--danger);
+  border-bottom: 1px solid var(--line);
+  font-size: 14px;
+  text-align: center;
+}
+
+/* The tickler sweep has stopped working (SweepWarning.tsx), looking like the backup's line. */
+.sweep-warning {
   grid-column: 1 / -1;
   margin: 0;
   padding: 8px 16px;

@@ -14,6 +14,7 @@ import {homedir} from 'node:os';
 import {basename, join, resolve} from 'node:path';
 import {flagValue, parseArgs} from '../core/args.ts';
 import {backupStatus, listBackups} from '../db/backup.ts';
+import {readSweepStatus} from '../db/tickler.ts';
 import {DB_FILE} from '../db/database.ts';
 import {EXIT_ERROR, EXIT_OK, EXIT_USAGE} from '../commands/context.ts';
 
@@ -222,7 +223,8 @@ export function serviceCommand(ctx: ServiceContext, argv: readonly string[]): nu
     }
 
     case 'status': {
-      // "Not running" is a fine answer and exits 0; a daily backup that has stopped is not, and exits 1 (I26).
+      // "Not running" is a fine answer and exits 0; a daily backup that has stopped is not, and exits 1 (I26),
+      // nor is a tickler sweep that has not worked for 10 minutes (I27).
       const printed = existsSync(plistPath) ? launchctl(['print', target]) : undefined;
       if (printed === undefined) ctx.out('not installed');
       else if (printed.code !== 0) ctx.out('installed, not running');
@@ -242,8 +244,13 @@ export function serviceCommand(ctx: ServiceContext, argv: readonly string[]): nu
       // With no daily backup at all, the database's own age stands in: a new install has had no time to take one.
       const backup = backupStatus(ctx.dataDir, now, existsSync(dbPath) ? statSync(dbPath).birthtime : now);
       if (backup.stale) ctx.out(backup.last === null ? 'warning: no daily backup has been taken: see serve.log' : `warning: no backup since ${new Date(backup.last).toLocaleString()}: see serve.log`);
+      // The server keeps its sweep's last success in the folder while it runs, and removes it when it stops.
+      const sweep = readSweepStatus(ctx.dataDir, now);
+      if (sweep?.stale === true) {
+        ctx.out(sweep.last === null ? 'warning: the tickler sweep has not worked since the server started: see serve.log' : `warning: the tickler sweep has not worked since ${new Date(sweep.last).toLocaleString()}: see serve.log`);
+      }
       ctx.out(`log: ${logPath}`);
-      return backup.stale ? EXIT_ERROR : EXIT_OK;
+      return backup.stale || sweep?.stale === true ? EXIT_ERROR : EXIT_OK;
     }
 
     case 'logs': {

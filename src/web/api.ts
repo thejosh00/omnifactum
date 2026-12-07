@@ -24,6 +24,8 @@ export interface Session {
   accounts: AccountInfo[];
   /** The daily backup: when the newest was written, and whether it has stopped (see backupStatus in src/db/backup.ts). */
   backup?: {last: string | null; stale: boolean};
+  /** The tickler sweep: when it last worked, and whether it has stopped (see sweepStatus in src/db/tickler.ts). */
+  sweep?: {last: string | null; stale: boolean};
 }
 
 export interface TaskList {
