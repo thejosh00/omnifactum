@@ -1,6 +1,6 @@
 # omnifactum — architecture
 
-Last checked against: `0a65390` on 2026-12-01 (Agent row, I1b and the I1b known gaps); `d51b0b4` on 2026-11-13; I1 against `1bbef66` on 2026-11-25; the backup row, I26 and the stale-backup decision against `be55632` on 2026-11-26; the sweep row, I27 and the R39 decision against `26114b0` on 2026-12-07
+Last checked against: `00a35c9` on 2026-12-25 for the API, You and Agent rows, `OMNI_ACTOR`, the secrets list, I5, I6, I7 and I9 (R62); `0a65390` on 2026-12-01 (Agent row, I1b and the I1b known gaps); `d51b0b4` on 2026-11-13; I1 against `1bbef66` on 2026-11-25; the backup row, I26 and the stale-backup decision against `be55632` on 2026-11-26; the sweep row, I27 and the R39 decision against `26114b0` on 2026-12-07
 
 ## Purpose and boundaries
 
@@ -32,7 +32,7 @@ flowchart LR
 | Commands | `src/commands/` | Every command, run on the server against the caller's account (`src/commands/run.ts`); defined once for CLI and agents |
 | Server | `src/server/server.ts` | Bun.serve: web bundle at "/", sessions, event stream, API; tickler sweep every minute (each item in its own transaction, I27), backup check every hour |
 | Request guard | `src/server/hostCheck.ts`, `src/server/pinLimit.ts` | Host/Origin check before any /api route; 5 wrong PINs a minute per address, then 429 |
-| API | `src/server/api.ts` | JSON routes, each write declaring its roles; intentions re-planned on the row, replacements need `If-Match` |
+| API | `src/server/api.ts` | JSON routes, each write declaring its roles; intentions re-planned on the row; a replacement (PATCH) is checked against the version in `If-Match`, or `version` in the body, only if the caller sends one (`expectedVersion`; the web app always does) |
 | Pure core | `src/core/` | Tasks, capture syntax, clarify, recurrence, filters, roles (`src/core/roles.ts`), the agent contract (`src/core/agentsDoc.ts`) |
 | Store | `src/db/store.ts` | One account seen by one actor; runs core's planners against the row inside one transaction and records an event |
 | Data layer | `src/db/` | Schema and migrations (`src/db/database.ts`), auth, events, projects, tickler, weekly, backups, file modes |
@@ -62,17 +62,21 @@ at open, unchanged, before the default accounts are seeded (I25).
 ## Trust boundaries
 
 Auth is attribution, not security (`src/db/auth.ts`): a token names an account and an actor,
-and the server decides by the token's role, never by `--actor` or OMNI_ACTOR (those only relabel
-the log for a person's token).
+and the server decides by the token's role, never by `--actor` or OMNI_ACTOR. Those only relabel
+the log for a person's token, ignored on an agent's (`effectiveStore` in `src/commands/run.ts`).
+**So an `agent:` name set that way on your token is a label, not a limit:** `omni done` does refuse
+it without `--force` (`src/commands/modify.ts:81`), but the caller has all your permissions, and
+dropping the variable is enough to use them. Only an agent's own token holds an agent back.
 
 | Actor | Gets in by | Can | Can't |
 |---|---|---|---|
-| You | `you` token (CLI), or a browser session after picking an account (and its PIN, if set) | everything | issue tokens over HTTP (no endpoint) |
-| Agent | `agent:<name>` token for one account | read anything, add, note, tag, submit, move to a state other than done; over HTTP only: edit a task's title, body, due, defer, waiting-on and project (PATCH `/api/tasks/:ref`, `src/server/api.ts:743`) and clarify a task into next, waiting or someday (`src/server/api.ts:463`). **Not intended, but allowed today (I1b):** capture straight into done with `omni add -s done`, move a task out of done, and clarify a done task back into next, waiting or someday over HTTP (`src/server/api.ts:769`) | move a task to done, `done`, rm/DELETE, clarify-discard, `--force`, reorder a list, record the weekly review, write projects or ticklers |
+| You (and any program holding your token, whatever `OMNI_ACTOR` says) | `you` token (CLI), or a browser session after picking an account (and its PIN, if set) | everything | issue tokens over HTTP (no endpoint) |
+| Agent | `agent:<name>` token for one account | read anything, add, note, tag, submit, move to a state other than done; over HTTP only: edit a task's title, body, due, defer, waiting-on and project, a done task's too (PATCH `/api/tasks/:ref`, `src/server/api.ts:743`) and clarify a task into next, waiting or someday (`src/server/api.ts:463`); **create a project by naming one that doesn't exist** when capturing, editing or clarifying a task over HTTP (`projectStemFor`, `src/server/api.ts:176`; `ensureProject` in `src/db/projects.ts`), where `omni add -p` only leaves the name on the task. **Not intended, but allowed today (I1b):** capture straight into done with `omni add -s done`, move a task out of done, and clarify a done task back into next, waiting or someday over HTTP (`src/server/api.ts:769`) | move a task to done, `done`, rm/DELETE, clarify-discard, `--force`, reorder a list, record the weekly review, use the project routes and commands that write (create with an outcome, edit, rename, move), write ticklers |
 | Shell access as you | `omni account` opens the database directly | issue or revoke any token, set PINs | (outside the model) |
 | The network | binds 127.0.0.1 unless `--host`/OMNI_HOST; refuses a non-loopback bind while any account has no PIN; Host must be a loopback name with our port or allowed; foreign-Origin writes get 403 | reach "/" and the account list; open any PIN-less account in a browser (as `you`); the rest needs a token or session | DNS-rebind, or guess PINs faster than 5 a minute |
 
-Secrets on disk: tokens and PINs in the database, a token in the token file. Directories 0700,
+Secrets on disk: tokens and browser session ids in the database, in plain text; PINs there only as
+hashes (`setPin` in `src/db/database.ts`); a token in the token file. Directories 0700,
 database, -wal, -shm, backups and token 0600; `omni serve` tightens looser ones on every start
 (`src/db/fileModes.ts`, copied from legenda). The logs/ directory isn't in that set.
 
@@ -85,11 +89,11 @@ database, -wal, -shm, backups and token 0600; `omni serve` tightens looser ones 
 | I2 | An agent can't record the weekly review or write ticklers | `tests/e2e/agent-roles.test.ts`: "recording the weekly review and the tickler routes are refused" |
 | I3 | Every write route and command declares its roles; undeclared means refused | `tests/e2e/agent-roles.test.ts`: "every non-GET route has a role declaration, and the table names every route", "every command has a role declaration, and the table names every command", "a command name the dispatcher does not know is refused, not run" |
 | I4 | A token's actor is `you` or `agent:<name>`, checked when made and when used | `tests/e2e/agent-roles.test.ts`: "createToken refuses an actor that is neither you nor agent:<name>", "an existing token with such an actor is refused, with how to re-issue it" |
-| I5 | Submit moves work to review and needs a note | `tests/e2e/review.test.ts`: "submit moves the task to review with the note attached", "submitting without a note is refused, since the note is the whole point" |
-| I6 | Concurrent writers lose nothing; a task completes once | `tests/e2e/concurrency.test.ts`: "every tag survives, none is lost — agents at a shell and a person in a browser", "exactly one succeeds and the rest say so clearly" |
-| I7 | A replacement from a stale copy is refused with the current task (409) | `tests/e2e/concurrency.test.ts`: "is refused with the current task, rather than overwriting what an agent did"; `tests/e2e/contract.test.ts`: "a stale PATCH really is refused with 409 and the current task, as it says" |
+| I5 | `submit` moves work to review and needs a note. Review itself doesn't: an agent can `move` a task there with none (`omni mv <task> review`, or `/api/tasks/:ref/move`) | `tests/e2e/review.test.ts`: "submit moves the task to review with the note attached", "submitting without a note is refused, since the note is the whole point" |
+| I6 | Concurrent writers lose nothing; a task completes once. Every write takes the lock first with `BEGIN IMMEDIATE` (`batch` in `src/db/store.ts`), so a second process writing to the file can't slip in between a read and its write | `tests/e2e/concurrency.test.ts`: "every tag survives, none is lost — agents at a shell and a person in a browser", "exactly one succeeds and the rest say so clearly". Their writes all go through one server process, so **`BEGIN IMMEDIATE` is unenforced**: with a plain `BEGIN` no test fails |
+| I7 | A replacement that names the version it was made from is refused with the current task (409) if that is stale. One that names none is applied over whatever is there (200) | `tests/e2e/concurrency.test.ts`: "is refused with the current task, rather than overwriting what an agent did"; `tests/e2e/contract.test.ts`: "a stale PATCH really is refused with 409 and the current task, as it says" |
 | I8 | Accounts never see each other's tasks | `tests/db/store.test.ts`: "accounts never see each other's tasks" |
-| I9 | Every committed change is an event naming its actor | `tests/db/store.test.ts`: "every committed change is announced with who made it" |
+| I9 | Every committed change to a task, project or tickler item is an event naming its actor. The weekly review's log is not: recording a pass emits only the events of the active projects it stamps, so none when there are none (`recordWeekly` in `src/db/weekly.ts`) | `tests/db/store.test.ts`: "every committed change is announced with who made it" |
 | I10 | With --json, success and failure are one envelope on stdout; exit codes 0–4 | `tests/e2e/contract.test.ts`: "match the ones the app uses", "a failure really is an envelope on stdout with stderr empty, as claimed"; `tests/e2e/concurrency.test.ts`: "a write reports busy as JSON on stdout, with nothing on stderr" |
 | I11 | `omni agents` and /api/agents serve the same contract, and its commands run | `tests/e2e/contract.test.ts`: "omni agents prints it, and the server serves the same text", "the ones in the command table run without erroring" |
 | I12 | A foreign Host, or a write with a foreign Origin, gets 403 | `tests/e2e/r2-host-origin.test.ts`: "Host: evil.example is refused with 403, naming the host and how to allow it", "a POST with a foreign Origin is refused with 403 and changes nothing" |
